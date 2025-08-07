@@ -1,0 +1,84 @@
+const { api } = require('./src/utils/api');
+const { subscribeMqtt, publishMqtt } = require('./src/mqtt/mqtt');
+const { initGpio, pollingGpio, readPins, waitPins, writePin } = require('./src/gpio/gpio');
+
+const PROPERTY_ID = 1;
+const POST_ID = 1;
+
+const INPUT = new Map([
+    [21, 'SENSOR_1'],
+    [20, 'SENSOR_2'],
+    [16, 'END_PROGRAM']
+]);
+
+const OUTPUT = new Map([
+    [17, 'PROGRAM_0'],
+    [27, 'PROGRAM_1'],
+    [22, 'PROGRAM_2'],
+    [23, 'PROGRAM_3']
+]);
+
+
+module.exports.writePin = (data) => {
+    if (data.params) {
+        const { pin, value, duration } = data.params;
+        writePin(pin, value, duration);
+    }
+}
+
+module.exports.startOrder = async (data) => {
+    console.log( 'startOrder', data );
+    await waitPins(new Map([
+        ['SENSOR_1', 1],
+        ['SENSOR_2', 1],
+    ]));
+    writePin(data?.params?.program_code, 0, 5000);
+
+    await publishMqtt(`/property/${PROPERTY_ID}/${POST_ID}/action`, { ...data,
+        action: 'startedOrder',
+    }, { qos: 2 });
+    await module.exports.endOrder(data);
+}
+
+module.exports.endOrder = async (data) => {
+    console.log( 'endOrder', data );
+    await waitPins(new Map([
+        ['END_PROGRAM', 0],
+    ]));
+    writePin('PROGRAM_1', 0, 5000);
+
+    await publishMqtt(`/property/${PROPERTY_ID}/${POST_ID}/action`, { ...data,
+        action: 'endedOrder',
+    }, { qos: 2 });
+}
+
+module.exports.runApp = async () => {
+    api(`/master/property/${PROPERTY_ID}`)
+        .then(async property => {
+            console.log('runApp', property.name);
+            await module.exports.runMqtt();
+            await module.exports.runGpio();
+        })
+        .catch(error => setTimeout(module.exports.runApp, 10000));
+}
+
+module.exports.runMqtt = async () => {
+    await subscribeMqtt(`/property/${PROPERTY_ID}/${POST_ID}/command`, async data => {
+        if (data && data.command && module.exports[data.command]) {
+            module.exports[data.command](data);
+        }
+    }, { qos: 2 });
+    await publishMqtt(`/property/${PROPERTY_ID}/${POST_ID}/action`, { action: 'connected' });
+}
+
+module.exports.runGpio = async () => {
+    await initGpio({ INPUT, OUTPUT });
+    await pollingGpio(['SENSOR_1', 'SENSOR_2'], async state => {
+        const [ SENSOR_1, SENSOR_2 ] = state;
+        const data = {
+            action: 'state',
+            is_busy: +(!SENSOR_1 || !SENSOR_2),
+        };
+        publishMqtt(`/property/${PROPERTY_ID}/${POST_ID}/action`, data);
+    });
+}
